@@ -78,6 +78,11 @@ namespace usb_uepcb
 		// the frame is complete (length prefix) before forwarding.
 		std::vector<u8> tx_accum;
 
+		// EP1 IN can only return 64 bytes per USB transaction.
+		// Keep the remaining bytes of the current RX frame here.
+		std::vector<u8> rx_partial;
+		size_t rx_offset = 0;
+
 		// Netplay peer transport. Role: 1P = host (listens), 2P-4P = join
 		// (connect to the host). The host also acts as an N-way hub, flooding
 		// every frame to all other peers, which handles both 2-player and
@@ -256,11 +261,14 @@ namespace usb_uepcb
 	static std::vector<u8> to_bulkin(const u8* eth, int len)
 	{
 		std::vector<u8> v;
-		v.reserve(2 + len + 8);
-		const int p = len + 8;
+		const int pad = len & 1;
+		const int p = len + pad + 8;
+		v.reserve(2 + p);
 		v.push_back(static_cast<u8>(p & 0xFF));
 		v.push_back(static_cast<u8>((p >> 8) & 0xFF));
 		v.insert(v.end(), eth, eth + len);
+		if (pad)
+			v.push_back(0);
 		v.insert(v.end(), 8, 0);
 		return v;
 	}
@@ -783,8 +791,8 @@ namespace usb_uepcb
 					int total = 2 + ethlen;
 					if (ethlen < 14 || ethlen > 1600)
 					{
-						s->tx_accum.clear(); // bad prefix -> reset
-						break;
+						s->tx_accum.erase(s->tx_accum.begin()); // bad prefix -> resync
+						continue;
 					}
 					if ((int)s->tx_accum.size() < total)
 						break; // wait for the rest of this frame
@@ -796,33 +804,80 @@ namespace usb_uepcb
 					static int g_oe = 0;
 					if (g_oe++ < 40 || (g_oe % 200) == 0)
 						Console.WriteLn("UePCB: OUT->peer #%d %dB ethertype=%02x%02x",
-							g_oe, ethlen, (n > 13 ? buf[12] : 0), (n > 13 ? buf[13] : 0));
+							g_oe, ethlen, (n > 15 ? buf[14] : 0), (n > 15 ? buf[15] : 0));
 				}
 				break;
 			}
 			case USB_TOKEN_IN:
 			{
-				// BULK IN (EP1) / INT IN (EP3): deliver one queued inbound
-				// frame if available.
-				std::vector<u8> frame;
-				if (pop_in_q(s, frame) && !frame.empty())
+				// BULK IN (EP1) / INT IN (EP3): EP1 can only return 64 bytes per
+				// USB transaction, so continue any partially transmitted RX frame
+				// before dequeuing the next one.
+				if (!s->rx_partial.empty())
 				{
-					const int copyLen = std::min<int>(p->buffer_size, (int)frame.size());
-					usb_packet_copy(p, frame.data(), copyLen);
+					const int remain =
+						static_cast<int>(s->rx_partial.size() - s->rx_offset);
+					const int copyLen =
+						std::min<int>(p->buffer_size, remain);
+
+					usb_packet_copy(p,
+						s->rx_partial.data() + s->rx_offset,
+						copyLen);
+
+					s->rx_offset += copyLen;
+
+					if (s->rx_offset >= s->rx_partial.size())
+					{
+						s->rx_partial.clear();
+						s->rx_offset = 0;
+					}
+
 					static int g_ie = 0;
 					if (g_ie++ < 40 || (g_ie % 200) == 0)
-						Console.WriteLn("UePCB: IN<-peer #%d %dB", g_ie, copyLen);
-				}
-				else if (ep == 3)
-				{
-					u8 ready = 0x40; // INT IN status: "ready"
-					usb_packet_copy(p, &ready, 1);
+						Console.WriteLn("UePCB: IN<-peer #%d %dB (partial)", g_ie, copyLen);
 				}
 				else
-					p->status = USB_RET_NAK; // no RX frame yet -> retry
+				{
+					std::vector<u8> frame;
+
+					if (pop_in_q(s, frame) && !frame.empty())
+					{
+						s->rx_partial = std::move(frame);
+						s->rx_offset = 0;
+
+						const int copyLen =
+							std::min<int>(p->buffer_size,
+								static_cast<int>(s->rx_partial.size()));
+
+						usb_packet_copy(p,
+							s->rx_partial.data(),
+							copyLen);
+
+						s->rx_offset = copyLen;
+
+						if (s->rx_offset >= s->rx_partial.size())
+						{
+							s->rx_partial.clear();
+							s->rx_offset = 0;
+						}
+
+						static int g_ie = 0;
+						if (g_ie++ < 40 || (g_ie % 200) == 0)
+							Console.WriteLn("UePCB: IN<-peer #%d %dB", g_ie, copyLen);
+					}
+					else if (ep == 3)
+					{
+						u8 ready = 0x40; // INT IN status: "ready"
+						usb_packet_copy(p, &ready, 1);
+					}
+					else
+					{
+						p->status = USB_RET_NAK; // no RX frame yet -> retry
+					}
+				}
 				break;
 			}
-			default:
+default:
 				p->status = USB_RET_STALL;
 				break;
 		}
